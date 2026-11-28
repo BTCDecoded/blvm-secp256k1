@@ -459,13 +459,7 @@ mod imp {
 
     /// BIP340 tagged hash for "bip324_ellswift_xonly_ecdh".
     fn tagged_hash_bip324_ellswift_xdh(data: &[u8]) -> [u8; 32] {
-        let tag = b"bip324_ellswift_xonly_ecdh";
-        let tag_hash = Sha256::digest(tag);
-        let mut hasher = Sha256::new();
-        hasher.update(tag_hash);
-        hasher.update(tag_hash);
-        hasher.update(data);
-        hasher.finalize().into()
+        crate::schnorr::tagged_hash(b"bip324_ellswift_xonly_ecdh", data)
     }
 
     /// BIP324 x-only ECDH hash: H_tag(ell_a64 || ell_b64 || x32).

@@ -6,8 +6,6 @@
 //! **Timing:** `nonce_gen` and tweak application use constant-time `k*G` for secret scalars.
 //! Verification and key aggregation (public points) use variable-time `ecmult` / `ecmult_gen`.
 
-use sha2::{Digest, Sha256};
-
 use crate::ecdsa::{ge_from_compressed, ge_to_compressed, pubkey_from_secret};
 use crate::ecmult;
 use crate::ecmult_gen_const;
@@ -17,12 +15,7 @@ use crate::scalar::Scalar;
 use crate::schnorr;
 
 fn tagged_hash(tag: &[u8], data: &[u8]) -> [u8; 32] {
-    let tag_hash = Sha256::digest(tag);
-    let mut hasher = Sha256::new();
-    hasher.update(tag_hash);
-    hasher.update(tag_hash);
-    hasher.update(data);
-    hasher.finalize().into()
+    schnorr::tagged_hash(tag, data)
 }
 
 const TAG_KEYAGG_LIST: &[u8] = b"KeyAgg list";
