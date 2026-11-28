@@ -17,8 +17,6 @@ path = "src/lib.rs"
 [dependencies]
 subtle = "2.5"
 getrandom = "0.2"
-num-bigint = "0.4"
-num-integer = "0.1"
 crossbeam-channel = "0.5"
 libloading = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
