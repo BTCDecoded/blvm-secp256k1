@@ -32,7 +32,6 @@ mod scalar_asm {
     }
 }
 
-use num_bigint::BigUint;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
 /// Scalar modulo group order n. 4x64 limb layout (x86_64, aarch64).
@@ -430,11 +429,7 @@ impl Scalar {
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            let a_big = scalar_to_biguint(a);
-            let n_big = scalar_to_biguint(&N);
-            let exp = &n_big - 2u32;
-            let inv_big = a_big.modpow(&exp, &n_big);
-            biguint_to_scalar(self, &inv_big);
+            scalar_fermat_inv(self, a);
         }
     }
 
@@ -534,21 +529,28 @@ fn scalar_from_signed62(r: &mut Scalar, a: &crate::modinv64::Signed62) {
     r.d[3] = ((v[3] as u64) >> 6) | ((v[4] as u64) << 56);
 }
 
-#[allow(dead_code)]
-fn scalar_to_biguint(s: &Scalar) -> BigUint {
-    let mut bytes = [0u8; 32];
-    s.get_b32(&mut bytes);
-    BigUint::from_bytes_be(&bytes)
-}
-
-#[allow(dead_code)]
-fn biguint_to_scalar(r: &mut Scalar, b: &BigUint) {
-    let bytes = b.to_bytes_be();
-    let mut buf = [0u8; 32];
-    let len = bytes.len().min(32);
-    let start = 32 - len;
-    buf[start..].copy_from_slice(&bytes[..len]);
-    r.set_b32(&buf);
+/// `a^(n-2) mod n`. Same exponent the previous `BigUint::modpow` fallback used.
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn scalar_fermat_inv(r: &mut Scalar, a: &Scalar) {
+    let exp = [N_0 - 2, N_1, N_2, N_3];
+    let mut result = Scalar::zero();
+    result.set_int(1);
+    let mut base = *a;
+    for limb in exp {
+        let mut w = limb;
+        for _ in 0..64 {
+            if w & 1 == 1 {
+                let mut next = Scalar::zero();
+                next.mul(&result, &base);
+                result = next;
+            }
+            let mut squared = Scalar::zero();
+            squared.mul(&base, &base);
+            base = squared;
+            w >>= 1;
+        }
+    }
+    *r = result;
 }
 
 fn read_be64(b: &[u8]) -> u64 {
@@ -652,16 +654,7 @@ fn scalar_mul_512_rust(l: &mut [u64; 8], a: &Scalar, b: &Scalar) {
     l[7] = c0;
 }
 
-#[allow(dead_code)]
-fn limbs_512_to_biguint(l: &[u64; 8]) -> BigUint {
-    let mut acc = BigUint::from(0u64);
-    for (i, &limb) in l.iter().enumerate() {
-        acc += BigUint::from(limb) << (64 * i);
-    }
-    acc
-}
-
-/// Limb-based 512→256 reduction mod n. Replaces BigUint for hot path.
+/// Limb-based 512→256 reduction mod n.
 /// Port of libsecp256k1 scalar_reduce_512 C fallback (muladd/extract).
 #[cfg(not(all(target_arch = "x86_64", not(target_os = "windows"))))]
 fn scalar_reduce_512_limbs(r: &mut Scalar, l: &[u64; 8]) {
@@ -984,6 +977,28 @@ mod tests {
     }
 
     #[test]
+    fn fermat_inv_matches_modinv64() {
+        let mut a = Scalar::zero();
+        a.set_int(0x1234_5678);
+        let mut via_modinv = Scalar::zero();
+        via_modinv.inv(&a);
+        let mut via_fermat = Scalar::zero();
+        scalar_fermat_inv(&mut via_fermat, &a);
+        assert!(bool::from(via_modinv.ct_eq(&via_fermat)));
+    }
+
+    fn split_abs_fits_128(s: &Scalar) -> bool {
+        let abs = if s.is_high() {
+            let mut negated = Scalar::zero();
+            negated.negate(s);
+            negated
+        } else {
+            *s
+        };
+        abs.d[2] == 0 && abs.d[3] == 0
+    }
+
+    #[test]
     fn test_split_lambda_ecdsa_scalar() {
         let mut k = Scalar::zero();
         k.d = [
@@ -993,35 +1008,12 @@ mod tests {
             4162584031737161978,
         ];
 
-        let n_big = scalar_to_biguint(&N);
-
         let mut r1 = Scalar::zero();
         let mut r2 = Scalar::zero();
         Scalar::split_lambda(&mut r1, &mut r2, &k);
 
-        let r1_big = scalar_to_biguint(&r1);
-        let r2_big = scalar_to_biguint(&r2);
-        let n_half = &n_big / BigUint::from(2u64);
-        let r1_abs = if r1_big > n_half {
-            &n_big - &r1_big
-        } else {
-            r1_big.clone()
-        };
-        let r2_abs = if r2_big > n_half {
-            &n_big - &r2_big
-        } else {
-            r2_big.clone()
-        };
-        assert!(
-            r1_abs.bits() <= 128,
-            "|r1| exceeds 128 bits: {}",
-            r1_abs.bits()
-        );
-        assert!(
-            r2_abs.bits() <= 128,
-            "|r2| exceeds 128 bits: {}",
-            r2_abs.bits()
-        );
+        assert!(split_abs_fits_128(&r1), "|r1| exceeds 128 bits");
+        assert!(split_abs_fits_128(&r2), "|r2| exceeds 128 bits");
 
         let mut lambda_r2 = Scalar::zero();
         lambda_r2.mul(&r2, &LAMBDA);
