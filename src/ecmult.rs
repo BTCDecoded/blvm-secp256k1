@@ -347,11 +347,18 @@ impl StraussScratch {
         points: &[Ge],
         ng: Option<&Scalar>,
     ) {
-        let pre_a = unsafe {
-            std::slice::from_raw_parts_mut(self.pre_a.as_mut_ptr() as *mut Ge, TABLE_A * n)
-        };
+        let n_slots = TABLE_A * n;
+        // `Ge` contains a `bool`. The slice below is only sound after every slot is a valid `Ge`.
+        for slot in &mut self.pre_a[..n_slots] {
+            slot.write(Ge::default());
+        }
+        for slot in &mut self.aux[..n_slots] {
+            slot.write(FieldElement::default());
+        }
+        let pre_a =
+            unsafe { std::slice::from_raw_parts_mut(self.pre_a.as_mut_ptr() as *mut Ge, n_slots) };
         let aux = unsafe {
-            std::slice::from_raw_parts_mut(self.aux.as_mut_ptr() as *mut FieldElement, TABLE_A * n)
+            std::slice::from_raw_parts_mut(self.aux.as_mut_ptr() as *mut FieldElement, n_slots)
         };
         let ps = unsafe { std::slice::from_raw_parts_mut(self.ps.as_mut_ptr(), n) };
         ecmult_strauss_multi(r, &points[..n], &scalars[..n], ng, pre_a, aux, ps);
@@ -554,17 +561,11 @@ pub fn ecmult_multi_strauss(r: &mut Gej, g_scalar: &Scalar, scalars: &[Scalar], 
 
 fn ecmult_multi_strauss_heap(r: &mut Gej, scalars: &[Scalar], points: &[Ge], ng: Option<&Scalar>) {
     let n = scalars.len().min(points.len());
-    let mut pre_a = Vec::with_capacity(n * TABLE_A);
-    let mut aux = Vec::with_capacity(n * TABLE_A);
-    // SAFETY: `ecmult_odd_multiples_table` fully initializes used slots before read.
-    unsafe {
-        pre_a.set_len(n * TABLE_A);
-        aux.set_len(n * TABLE_A);
-    }
-    let mut ps: Vec<std::mem::MaybeUninit<StraussPointState>> = Vec::with_capacity(n);
-    unsafe {
-        ps.set_len(n);
-    }
+    let mut pre_a = vec![Ge::default(); n * TABLE_A];
+    let mut aux = vec![FieldElement::default(); n * TABLE_A];
+    // `MaybeUninit` drop does not read the point state. Only `no` slots are written.
+    let mut ps: Vec<std::mem::MaybeUninit<StraussPointState>> =
+        (0..n).map(|_| std::mem::MaybeUninit::uninit()).collect();
     ecmult_strauss_multi(r, points, scalars, ng, &mut pre_a, &mut aux, &mut ps);
 }
 
