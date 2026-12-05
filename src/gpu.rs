@@ -31,6 +31,11 @@ const BLVM_SECP_GPU_OK: c_int = 0;
 /// Tuned above the CPU↔GPU crossover (~1k sigs on current Zeus benches).
 pub const GPU_BATCH_MIN: usize = 1024;
 
+/// Default minimum Schnorr batch size for GPU launch (overridable via
+/// `BLVM_SECP_GPU_SCHNORR_BATCH_MIN`). Taproot blocks at 750k–978k commonly carry
+/// 256–511 Schnorr signatures, below the 512–1024 ECDSA floor.
+pub const GPU_SCHNORR_BATCH_MIN: usize = 256;
+
 type GpuCtx = c_void;
 
 #[link(name = "blvm_secp_gpu", kind = "static")]
@@ -118,6 +123,27 @@ pub fn gpu_batch_min() -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 1)
             .unwrap_or(GPU_BATCH_MIN)
+    })
+}
+
+pub(crate) fn parse_schnorr_batch_min(env_val: Option<&str>, ecdsa_min: usize) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| GPU_SCHNORR_BATCH_MIN.min(ecdsa_min.max(1)))
+}
+
+/// Runtime Schnorr batch-size floor (`BLVM_SECP_GPU_SCHNORR_BATCH_MIN`, default
+/// `min(GPU_SCHNORR_BATCH_MIN, gpu_batch_min())`).
+pub fn gpu_schnorr_batch_min() -> usize {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        parse_schnorr_batch_min(
+            std::env::var("BLVM_SECP_GPU_SCHNORR_BATCH_MIN")
+                .ok()
+                .as_deref(),
+            gpu_batch_min(),
+        )
     })
 }
 
@@ -560,8 +586,50 @@ pub struct EcdsaGpuJob {
     pub reply: std::sync::mpsc::SyncSender<Option<Vec<bool>>>,
 }
 
+struct SchnorrGpuJob {
+    msgs: Vec<u8>,
+    pubkeys: Vec<[u8; 32]>,
+    sigs: Vec<[u8; 64]>,
+    n: usize,
+    reply: std::sync::mpsc::SyncSender<Option<Vec<bool>>>,
+}
+
+enum GpuJob {
+    Ecdsa(EcdsaGpuJob),
+    Schnorr(SchnorrGpuJob),
+}
+
 struct SubmitterHub {
-    tx: crossbeam_channel::Sender<EcdsaGpuJob>,
+    tx: crossbeam_channel::Sender<GpuJob>,
+}
+
+fn run_schnorr_on_ctx(
+    ctx: *mut GpuCtx,
+    msg_buf: &[u8],
+    pubkeys: &[[u8; 32]],
+    sigs: &[[u8; 64]],
+    n: usize,
+) -> Result<Vec<bool>, c_int> {
+    let mut out = vec![0u8; n];
+    let rc = unsafe {
+        blvm_secp_gpu_schnorr_verify_batch(
+            ctx,
+            msg_buf.as_ptr(),
+            pubkeys.as_ptr() as *const u8,
+            sigs.as_ptr() as *const u8,
+            n,
+            out.as_mut_ptr(),
+        )
+    };
+    if rc != BLVM_SECP_GPU_OK {
+        return Err(rc);
+    }
+    if device_crypto_ok() {
+        Ok(out.into_iter().map(|b| b != 0).collect())
+    } else {
+        let msg_slices: Vec<&[u8]> = (0..n).map(|i| &msg_buf[i * 32..(i + 1) * 32]).collect();
+        Ok(schnorr_host_bridge_fill(sigs, &msg_slices, pubkeys, n))
+    }
 }
 
 fn submitter_hub() -> Option<&'static SubmitterHub> {
@@ -574,7 +642,7 @@ fn submitter_hub() -> Option<&'static SubmitterHub> {
             Some(p) => p,
             None => return None,
         };
-        let (tx, rx) = crossbeam_channel::unbounded::<EcdsaGpuJob>();
+        let (tx, rx) = crossbeam_channel::unbounded::<GpuJob>();
         let n_workers = pool.slots.len().max(1);
         for w in 0..n_workers {
             let rx = rx.clone();
@@ -582,44 +650,90 @@ fn submitter_hub() -> Option<&'static SubmitterHub> {
                 .name(format!("blvm-secp-gpu-{w}"))
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
-                        let n = job.sigs.len().min(job.msgs.len()).min(job.pubkeys.len());
-                        if n == 0 {
-                            let _ = job.reply.send(Some(Vec::new()));
-                            continue;
-                        }
-                        let t_lock = Instant::now();
-                        let locked = lock_gpu_slot();
-                        let lock_ns = t_lock.elapsed().as_nanos() as u64;
-                        let Some((mut guard, _)) = locked else {
-                            let _ = job.reply.send(None);
-                            continue;
-                        };
-                        let Some(st) = guard.as_mut() else {
-                            let _ = job.reply.send(None);
-                            continue;
-                        };
-                        let t_k = Instant::now();
-                        let result = run_ecdsa_on_ctx(
-                            st.ctx,
-                            &job.msgs[..n],
-                            &job.pubkeys[..n],
-                            &job.sigs[..n],
-                            n,
-                        );
-                        let kernel_ns = t_k.elapsed().as_nanos() as u64;
-                        match result {
-                            Ok(v) => {
-                                if gpu_timers_enabled() {
-                                    GPU_TIMERS.record(n, lock_ns, 0, kernel_ns);
+                        match job {
+                            GpuJob::Ecdsa(job) => {
+                                let n = job.sigs.len().min(job.msgs.len()).min(job.pubkeys.len());
+                                if n == 0 {
+                                    let _ = job.reply.send(Some(Vec::new()));
+                                    continue;
                                 }
-                                let _ = job.reply.send(Some(v));
-                            }
-                            Err(rc) => {
-                                disable_slot(
-                                    &mut guard,
-                                    &format!("ECDSA batch launch failed rc={rc}"),
+                                let t_lock = Instant::now();
+                                let locked = lock_gpu_slot();
+                                let lock_ns = t_lock.elapsed().as_nanos() as u64;
+                                let Some((mut guard, _)) = locked else {
+                                    let _ = job.reply.send(None);
+                                    continue;
+                                };
+                                let Some(st) = guard.as_mut() else {
+                                    let _ = job.reply.send(None);
+                                    continue;
+                                };
+                                let t_k = Instant::now();
+                                let result = run_ecdsa_on_ctx(
+                                    st.ctx,
+                                    &job.msgs[..n],
+                                    &job.pubkeys[..n],
+                                    &job.sigs[..n],
+                                    n,
                                 );
-                                let _ = job.reply.send(None);
+                                let kernel_ns = t_k.elapsed().as_nanos() as u64;
+                                match result {
+                                    Ok(v) => {
+                                        if gpu_timers_enabled() {
+                                            GPU_TIMERS.record(n, lock_ns, 0, kernel_ns);
+                                        }
+                                        let _ = job.reply.send(Some(v));
+                                    }
+                                    Err(rc) => {
+                                        disable_slot(
+                                            &mut guard,
+                                            &format!("ECDSA batch launch failed rc={rc}"),
+                                        );
+                                        let _ = job.reply.send(None);
+                                    }
+                                }
+                            }
+                            GpuJob::Schnorr(job) => {
+                                let n = job.n;
+                                if n == 0 {
+                                    let _ = job.reply.send(Some(Vec::new()));
+                                    continue;
+                                }
+                                let t_lock = Instant::now();
+                                let locked = lock_gpu_slot();
+                                let lock_ns = t_lock.elapsed().as_nanos() as u64;
+                                let Some((mut guard, _)) = locked else {
+                                    let _ = job.reply.send(None);
+                                    continue;
+                                };
+                                let Some(st) = guard.as_mut() else {
+                                    let _ = job.reply.send(None);
+                                    continue;
+                                };
+                                let t_k = Instant::now();
+                                let result = run_schnorr_on_ctx(
+                                    st.ctx,
+                                    &job.msgs,
+                                    &job.pubkeys[..n],
+                                    &job.sigs[..n],
+                                    n,
+                                );
+                                let kernel_ns = t_k.elapsed().as_nanos() as u64;
+                                match result {
+                                    Ok(v) => {
+                                        if gpu_timers_enabled() {
+                                            GPU_TIMERS.record(n, lock_ns, 0, kernel_ns);
+                                        }
+                                        let _ = job.reply.send(Some(v));
+                                    }
+                                    Err(rc) => {
+                                        disable_slot(
+                                            &mut guard,
+                                            &format!("Schnorr batch launch failed rc={rc}"),
+                                        );
+                                        let _ = job.reply.send(None);
+                                    }
+                                }
                             }
                         }
                     }
@@ -654,7 +768,7 @@ pub fn enqueue_ecdsa_job(
         sigs,
         reply: rtx,
     };
-    hub.tx.send(job).ok()?;
+    hub.tx.send(GpuJob::Ecdsa(job)).ok()?;
     Some(rrx)
 }
 
@@ -737,39 +851,45 @@ fn schnorr_verify_batch_ungated(
     pubkeys: &[[u8; 32]],
     n: usize,
 ) -> Option<Vec<bool>> {
-    let (mut guard, lock_ns) = lock_gpu_slot()?;
-    let ctx = guard.as_mut()?.ctx;
-
     let t_pack = Instant::now();
     let mut msg_buf = Vec::with_capacity(n * 32);
     for m in msgs.iter().take(n) {
         msg_buf.extend_from_slice(m);
     }
     let pack_ns = t_pack.elapsed().as_nanos() as u64;
-    let mut out = vec![0u8; n];
+
+    if gpu_submitters_enabled() {
+        if let Some(hub) = submitter_hub() {
+            let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+            let job = SchnorrGpuJob {
+                msgs: msg_buf,
+                pubkeys: pubkeys[..n].to_vec(),
+                sigs: sigs[..n].to_vec(),
+                n,
+                reply: rtx,
+            };
+            hub.tx.send(GpuJob::Schnorr(job)).ok()?;
+            return rrx.recv().ok().flatten();
+        }
+    }
+
+    let (mut guard, lock_ns) = lock_gpu_slot()?;
+    let ctx = guard.as_mut()?.ctx;
+
     let t_k = Instant::now();
-    let rc = unsafe {
-        blvm_secp_gpu_schnorr_verify_batch(
-            ctx,
-            msg_buf.as_ptr(),
-            pubkeys.as_ptr() as *const u8,
-            sigs.as_ptr() as *const u8,
-            n,
-            out.as_mut_ptr(),
-        )
-    };
+    let result = run_schnorr_on_ctx(ctx, &msg_buf, pubkeys, sigs, n);
     let kernel_ns = t_k.elapsed().as_nanos() as u64;
-    if rc != BLVM_SECP_GPU_OK {
-        disable_slot(&mut guard, &format!("Schnorr batch launch failed rc={rc}"));
-        return None;
-    }
-    if gpu_timers_enabled() {
-        GPU_TIMERS.record(n, lock_ns, pack_ns, kernel_ns);
-    }
-    if device_crypto_ok() {
-        Some(out.into_iter().map(|b| b != 0).collect())
-    } else {
-        Some(schnorr_host_bridge_fill(sigs, msgs, pubkeys, n))
+    match result {
+        Ok(v) => {
+            if gpu_timers_enabled() {
+                GPU_TIMERS.record(n, lock_ns, pack_ns, kernel_ns);
+            }
+            Some(v)
+        }
+        Err(rc) => {
+            disable_slot(&mut guard, &format!("Schnorr batch launch failed rc={rc}"));
+            None
+        }
     }
 }
 
@@ -784,7 +904,7 @@ pub fn try_schnorr_verify_batch(
     if n == 0 {
         return Some(Vec::new());
     }
-    if n < gpu_batch_min() {
+    if n < gpu_schnorr_batch_min() {
         return None;
     }
     if msgs.iter().take(n).any(|m| m.len() != 32) {
@@ -824,4 +944,18 @@ pub fn gpu_available() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schnorr_batch_min_defaults_to_256_and_honors_override() {
+        assert_eq!(parse_schnorr_batch_min(None, 1024), 256);
+        assert_eq!(parse_schnorr_batch_min(None, 512), 256);
+        assert_eq!(parse_schnorr_batch_min(None, 128), 128);
+        assert_eq!(parse_schnorr_batch_min(Some("64"), 1024), 64);
+        assert_eq!(parse_schnorr_batch_min(Some("0"), 512), 256);
+    }
 }
