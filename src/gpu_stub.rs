@@ -6,9 +6,17 @@
 /// Default minimum batch size (matches the CUDA module).
 pub const GPU_BATCH_MIN: usize = 1024;
 
+/// Default minimum Schnorr batch size (matches the CUDA module).
+pub const GPU_SCHNORR_BATCH_MIN: usize = 256;
+
 /// Runtime batch-size floor.
 pub fn gpu_batch_min() -> usize {
     GPU_BATCH_MIN
+}
+
+/// Runtime Schnorr batch-size floor.
+pub fn gpu_schnorr_batch_min() -> usize {
+    GPU_SCHNORR_BATCH_MIN
 }
 
 /// Context-pool size (unused without CUDA).
