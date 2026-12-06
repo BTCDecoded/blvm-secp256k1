@@ -1,4 +1,4 @@
-//! CPU-only stubs when CUDA kernels were not compiled (`cfg(not(has_cuda_kernels))`).
+//! CPU-only stubs on non-64-bit targets where embedded 64-bit PTX CUDA is unused.
 //!
 //! Same public surface as [`crate::gpu`] so callers can always try GPU and
 //! fall back when this module returns `None` / `false`.

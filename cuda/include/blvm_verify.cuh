@@ -90,6 +90,7 @@ BLVM_HD int blvm_schnorr_verify_one(const uint8_t msg32[32], const uint8_t pkx[3
 }
 
 #ifdef __CUDACC__
+extern "C" {
 __global__ void blvm_ecdsa_verify_batch_kernel(const uint8_t* msgs, const uint8_t* pks,
                                                const uint8_t* sigs, uint8_t* out, size_t n,
                                                const GeStorage* pre_g,
@@ -105,5 +106,6 @@ __global__ void blvm_schnorr_verify_batch_kernel(const uint8_t* msgs, const uint
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     out[i] = (uint8_t)blvm_schnorr_verify_one(msgs + i * 32, pks + i * 32, sigs + i * 64);
+}
 }
 #endif

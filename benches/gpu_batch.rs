@@ -1,12 +1,10 @@
-//! CPU vs GPU batch verify (`cfg(blvm_secp_gpu)` / feature `gpu`).
+//! CPU vs GPU batch verify (runtime-loaded CUDA PTX).
 //!
 //! ```bash
-//! cargo bench --features gpu --bench gpu_batch
+//! cargo bench --bench gpu_batch
 //! # quick:
-//! cargo bench --features gpu --bench gpu_batch -- --sample-size 20 --warm-up-time 1 --measurement-time 2
+//! cargo bench --bench gpu_batch -- --sample-size 20 --warm-up-time 1 --measurement-time 2
 //! ```
-
-#![cfg(has_cuda_kernels)]
 
 use std::hint::black_box;
 use std::time::Instant;
