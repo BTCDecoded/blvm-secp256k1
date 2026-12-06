@@ -447,14 +447,17 @@ BLVM_HD void ecmult_shamir_glv(Gej* r, const Gej* q, const Sc* na, const Sc* ng)
     if (da.k1_neg) fe_neg(&pts[0].y, &pts[0].y);
     fe_mul(&pts[1].x, &aff_g.x, &beta);
     pts[1].y = aff_g.y;
+    pts[1].infinity = 0;
     if (da.k2_neg) fe_neg(&pts[1].y, &pts[1].y);
     pts[2] = aff_q;
     if (db.k1_neg) fe_neg(&pts[2].y, &pts[2].y);
     fe_mul(&pts[3].x, &aff_q.x, &beta);
     pts[3].y = aff_q.y;
+    pts[3].infinity = 0;
     if (db.k2_neg) fe_neg(&pts[3].y, &pts[3].y);
 
     Ge table[16];
+    ge_set_inf(&table[0]);
     table[1] = pts[0];
     table[2] = pts[1];
     table[4] = pts[2];
@@ -533,6 +536,7 @@ BLVM_HD void ecmult_shamir_glv(Gej* r, const Gej* q, const Sc* na, const Sc* ng)
         fe_mul(&zi3, &zi2, &z_inv[i]);
         fe_mul(&table[tbl_map[i]].x, &jc[i].x, &zi2);
         fe_mul(&table[tbl_map[i]].y, &jc[i].y, &zi3);
+        table[tbl_map[i]].infinity = 0;
     }
 
     int len1 = sc_bitlen(&da.k1);
