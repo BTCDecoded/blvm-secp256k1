@@ -1,8 +1,9 @@
 //! commons-secp256k1: Rust reimplementation of libsecp256k1
 //!
 //! Pure Rust implementation with vendored ASM for hot paths (ARM32 field, x86_64 scalar).
-//! CUDA batch verify is compiled in when `nvcc` is found (`cfg(has_cuda_kernels)`).
-//! `libcudart` is loaded at runtime. No device or no library means the CPU path.
+//! CUDA batch verify embeds portable PTX and loads the CUDA Driver API (`libcuda.so.1` /
+//! `nvcuda.dll`) at runtime on 64-bit targets. No `nvcc` or CUDA toolkit is needed at build
+//! time; when no NVIDIA driver or GPU is present at runtime, calls stay on the CPU path.
 //!
 //! ## Context-free API
 //!
@@ -16,9 +17,9 @@ pub mod ecdsa;
 pub mod ecmult;
 mod ecmult_const;
 mod ecmult_gen_comb;
-#[cfg(has_cuda_kernels)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod gpu;
-#[cfg(not(has_cuda_kernels))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "gpu_stub.rs"]
 pub mod gpu;
 pub use ecmult_const::ecmult_const;

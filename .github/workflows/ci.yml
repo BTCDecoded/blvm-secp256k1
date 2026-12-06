@@ -35,8 +35,8 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@v2
 
-      # Kernels compile when nvcc is present. libcudart is not linked.
-      # BLVM_SECP256K1_NO_GPU=1 forces a CPU-only build.
+      # Portable PTX is embedded and loaded at runtime via libcuda Driver API.
+      # No nvcc, CUDA toolkit, or libcudart is needed at build or runtime.
       - name: Build
         run: cargo build --release
 

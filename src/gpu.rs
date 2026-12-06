@@ -1,11 +1,13 @@
-//! In-tree CUDA GPU batch verify (`cfg(has_cuda_kernels)`; auto when nvcc is found).
+//! In-tree CUDA GPU batch verify via embedded portable PTX and the CUDA Driver API.
 //!
-//! Links static `libblvm_secp_gpu` built from `cuda/` via nvcc (see `build.rs`).
-//! `libcudart` is not a link dependency. [`cuda_dyn`] loads it on first use.
-//! No UltrafastSecp256k1 / `libufsecp`.
+//! No `nvcc`, no `libcudart`, and no link-time CUDA dependency. Portable PTX
+//! (`cuda/blvm_secp_gpu.ptx.zlib`) is embedded at compile time and loaded at
+//! runtime through [`cuda_dyn`] (`libcuda.so.1` / `nvcuda.dll`) whenever an
+//! NVIDIA driver and device are available. Otherwise calls transparently fall
+//! back to the CPU path.
 //!
 //! ## Runtime policy
-//! - **Default on** when CUDA + ctx create succeed.
+//! - **Default on** when the NVIDIA driver + PTX load + init KAT succeed.
 //! - Opt out: `BLVM_SECP_GPU=0` (also `false` / `off` / `no`).
 //! - Batch threshold: `BLVM_SECP_GPU_BATCH_MIN` (default **1024**; below this GPU loses to CPU).
 //! - Context pool: `BLVM_SECP_GPU_CTXS` (default **1**).
@@ -16,16 +18,32 @@
 //! - Pool create runs a device init KAT; failure → no GPU pool (CPU only).
 //! - Compact SoA (`[[u8;32]]` / `33` / `64`) passed as contiguous pointers.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::os::raw::c_void;
+use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
-
-use std::os::raw::{c_char, c_int, c_void};
 
 #[path = "cuda_dyn.rs"]
 mod cuda_dyn;
 
-const BLVM_SECP_GPU_OK: c_int = 0;
+use cuda_dyn::{
+    CU_STREAM_NON_BLOCKING, CUDA_SUCCESS, CuContext, CuDevice, CuDevicePtr, CuFunction, CuModule,
+    CuResult, CuStream, CudaDriver,
+};
+
+/// Zlib-compressed portable PTX (`.version 7.0`, `.target sm_75`), built from
+/// `cuda/src/kernels.cu` via `cuda/build_ptx.sh`.
+const EMBEDDED_PTX_ZLIB: &[u8] = include_bytes!("../cuda/blvm_secp_gpu.ptx.zlib");
+
+const ECDSA_KERNEL_NAME: &CStr = c"blvm_ecdsa_verify_batch_kernel";
+const SCHNORR_KERNEL_NAME: &CStr = c"blvm_schnorr_verify_batch_kernel";
+
+/// 128 threads/block: heavy-register EC kernels lose occupancy at 256.
+const THREADS_PER_BLOCK: u32 = 128;
 
 /// Default minimum batch size for GPU launch (overridable via `BLVM_SECP_GPU_BATCH_MIN`).
 /// Tuned above the CPU↔GPU crossover (~1k sigs on current Zeus benches).
@@ -36,54 +54,357 @@ pub const GPU_BATCH_MIN: usize = 1024;
 /// 256–511 Schnorr signatures, below the 512–1024 ECDSA floor.
 pub const GPU_SCHNORR_BATCH_MIN: usize = 256;
 
-type GpuCtx = c_void;
-
-#[link(name = "blvm_secp_gpu", kind = "static")]
-unsafe extern "C" {
-    fn blvm_secp_gpu_is_available() -> c_int;
-    fn blvm_secp_gpu_device_count() -> u32;
-    fn blvm_secp_gpu_ctx_create(ctx_out: *mut *mut GpuCtx, device_index: u32) -> c_int;
-    fn blvm_secp_gpu_ctx_destroy(ctx: *mut GpuCtx);
-    fn blvm_secp_gpu_ctx_set_pre_g(
-        ctx: *mut GpuCtx,
-        pre_g: *const u8,
-        pre_g_128: *const u8,
-        n_entries: usize,
-    ) -> c_int;
-    fn blvm_secp_gpu_ecdsa_verify_batch(
-        ctx: *mut GpuCtx,
-        msg_hashes32: *const u8,
-        pubkeys33: *const u8,
-        sigs64: *const u8,
-        count: usize,
-        out_results: *mut u8,
-    ) -> c_int;
-    fn blvm_secp_gpu_schnorr_verify_batch(
-        ctx: *mut GpuCtx,
-        msg_hashes32: *const u8,
-        pubkeys_x32: *const u8,
-        sigs64: *const u8,
-        count: usize,
-        out_results: *mut u8,
-    ) -> c_int;
-    #[allow(dead_code)]
-    fn blvm_secp_gpu_error_str(err: c_int) -> *const c_char;
+thread_local! {
+    static TLS_CU_CTX: Cell<CuContext> = const { Cell::new(ptr::null_mut()) };
 }
 
+fn ensure_ctx(drv: &CudaDriver, cu_ctx: CuContext) -> Result<(), CuResult> {
+    if TLS_CU_CTX.with(|c| c.get()) == cu_ctx {
+        return Ok(());
+    }
+    let rc = unsafe { (drv.cu_ctx_set_current)(cu_ctx) };
+    if rc != CUDA_SUCCESS {
+        return Err(rc);
+    }
+    TLS_CU_CTX.with(|c| c.set(cu_ctx));
+    Ok(())
+}
+
+/// Shared per-device CUDA state: retained primary context, loaded PTX module,
+/// kernel handles, and read-only `PRE_G` / `PRE_G_128` tables.
+struct DeviceRuntime {
+    drv: &'static CudaDriver,
+    device: CuDevice,
+    cu_ctx: CuContext,
+    module: CuModule,
+    ecdsa_fn: CuFunction,
+    schnorr_fn: CuFunction,
+    d_pre_g: CuDevicePtr,
+    d_pre_g_128: CuDevicePtr,
+}
+
+// SAFETY: CUDA primary contexts, modules, functions, and read-only device allocations
+// are safe to share across threads; each thread binds `cu_ctx` via `ensure_ctx`.
+unsafe impl Send for DeviceRuntime {}
+unsafe impl Sync for DeviceRuntime {}
+
+impl Drop for DeviceRuntime {
+    fn drop(&mut self) {
+        let _ = ensure_ctx(self.drv, self.cu_ctx);
+        unsafe {
+            if self.d_pre_g != 0 {
+                let _ = (self.drv.cu_mem_free)(self.d_pre_g);
+            }
+            if self.d_pre_g_128 != 0 {
+                let _ = (self.drv.cu_mem_free)(self.d_pre_g_128);
+            }
+            if !self.module.is_null() {
+                let _ = (self.drv.cu_module_unload)(self.module);
+            }
+            let _ = (self.drv.cu_device_primary_ctx_release)(self.device);
+        }
+        TLS_CU_CTX.with(|c| {
+            if c.get() == self.cu_ctx {
+                c.set(ptr::null_mut());
+            }
+        });
+    }
+}
+
+impl DeviceRuntime {
+    fn create(drv: &'static CudaDriver, device_index: u32, ptx_nul: &[u8]) -> Result<Self, String> {
+        let mut device: CuDevice = 0;
+        let rc = unsafe { (drv.cu_device_get)(&mut device, device_index as i32) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuDeviceGet({device_index}) rc={rc}"));
+        }
+
+        let mut cu_ctx: CuContext = ptr::null_mut();
+        let rc = unsafe { (drv.cu_device_primary_ctx_retain)(&mut cu_ctx, device) };
+        if rc != CUDA_SUCCESS || cu_ctx.is_null() {
+            return Err(format!("cuDevicePrimaryCtxRetain({device_index}) rc={rc}"));
+        }
+
+        if let Err(rc) = ensure_ctx(drv, cu_ctx) {
+            unsafe {
+                let _ = (drv.cu_device_primary_ctx_release)(device);
+            }
+            return Err(format!("cuCtxSetCurrent({device_index}) rc={rc}"));
+        }
+
+        let mut module: CuModule = ptr::null_mut();
+        let rc = unsafe { (drv.cu_module_load_data)(&mut module, ptx_nul.as_ptr().cast()) };
+        if rc != CUDA_SUCCESS || module.is_null() {
+            unsafe {
+                let _ = (drv.cu_device_primary_ctx_release)(device);
+            }
+            return Err(format!("cuModuleLoadData({device_index}) rc={rc}"));
+        }
+
+        let mut ecdsa_fn: CuFunction = ptr::null_mut();
+        let rc_e = unsafe {
+            (drv.cu_module_get_function)(&mut ecdsa_fn, module, ECDSA_KERNEL_NAME.as_ptr())
+        };
+        let mut schnorr_fn: CuFunction = ptr::null_mut();
+        let rc_s = unsafe {
+            (drv.cu_module_get_function)(&mut schnorr_fn, module, SCHNORR_KERNEL_NAME.as_ptr())
+        };
+        if rc_e != CUDA_SUCCESS
+            || ecdsa_fn.is_null()
+            || rc_s != CUDA_SUCCESS
+            || schnorr_fn.is_null()
+        {
+            unsafe {
+                let _ = (drv.cu_module_unload)(module);
+                let _ = (drv.cu_device_primary_ctx_release)(device);
+            }
+            return Err(format!(
+                "cuModuleGetFunction({device_index}) ecdsa={rc_e} schnorr={rc_s}"
+            ));
+        }
+
+        let (pre_g, pre_g_128) = crate::ecmult::pre_g_table_bytes();
+        const N_ENTRIES: usize = 8192;
+        debug_assert_eq!(pre_g.len(), N_ENTRIES * 64);
+        debug_assert_eq!(pre_g_128.len(), N_ENTRIES * 64);
+
+        let mut d_pre_g: CuDevicePtr = 0;
+        let mut d_pre_g_128: CuDevicePtr = 0;
+        let alloc_ok = unsafe {
+            (drv.cu_mem_alloc)(&mut d_pre_g, pre_g.len()) == CUDA_SUCCESS
+                && (drv.cu_mem_alloc)(&mut d_pre_g_128, pre_g_128.len()) == CUDA_SUCCESS
+                && (drv.cu_memcpy_htod)(d_pre_g, pre_g.as_ptr().cast(), pre_g.len()) == CUDA_SUCCESS
+                && (drv.cu_memcpy_htod)(d_pre_g_128, pre_g_128.as_ptr().cast(), pre_g_128.len())
+                    == CUDA_SUCCESS
+        };
+        if !alloc_ok {
+            unsafe {
+                if d_pre_g != 0 {
+                    let _ = (drv.cu_mem_free)(d_pre_g);
+                }
+                if d_pre_g_128 != 0 {
+                    let _ = (drv.cu_mem_free)(d_pre_g_128);
+                }
+                let _ = (drv.cu_module_unload)(module);
+                let _ = (drv.cu_device_primary_ctx_release)(device);
+            }
+            return Err(format!("PRE_G upload failed on device={device_index}"));
+        }
+
+        Ok(Self {
+            drv,
+            device,
+            cu_ctx,
+            module,
+            ecdsa_fn,
+            schnorr_fn,
+            d_pre_g,
+            d_pre_g_128,
+        })
+    }
+}
+
+/// Per-slot CUDA execution stream and grow-only device scratch buffers.
 struct GpuState {
-    ctx: *mut GpuCtx,
+    dev: Arc<DeviceRuntime>,
     device_index: u32,
+    stream: CuStream,
+    d_msgs: CuDevicePtr,
+    d_pks: CuDevicePtr,
+    d_sigs: CuDevicePtr,
+    d_out: CuDevicePtr,
+    cap_msgs: usize,
+    cap_pks: usize,
+    cap_sigs: usize,
+    cap_out: usize,
 }
 
-// SAFETY: each gpu_ctx is single-thread; we serialize per slot via Mutex.
+// SAFETY: each slot is serialized behind its own Mutex and calls `ensure_ctx` before use.
 unsafe impl Send for GpuState {}
 
 impl Drop for GpuState {
     fn drop(&mut self) {
-        if !self.ctx.is_null() {
-            unsafe { blvm_secp_gpu_ctx_destroy(self.ctx) };
-            self.ctx = std::ptr::null_mut();
+        let _ = ensure_ctx(self.dev.drv, self.dev.cu_ctx);
+        unsafe {
+            if self.d_msgs != 0 {
+                let _ = (self.dev.drv.cu_mem_free)(self.d_msgs);
+            }
+            if self.d_pks != 0 {
+                let _ = (self.dev.drv.cu_mem_free)(self.d_pks);
+            }
+            if self.d_sigs != 0 {
+                let _ = (self.dev.drv.cu_mem_free)(self.d_sigs);
+            }
+            if self.d_out != 0 {
+                let _ = (self.dev.drv.cu_mem_free)(self.d_out);
+            }
+            if !self.stream.is_null() {
+                let _ = (self.dev.drv.cu_stream_destroy)(self.stream);
+            }
         }
+    }
+}
+
+impl GpuState {
+    fn create(dev: Arc<DeviceRuntime>, device_index: u32) -> Result<Self, CuResult> {
+        ensure_ctx(dev.drv, dev.cu_ctx)?;
+        let mut stream: CuStream = ptr::null_mut();
+        let rc = unsafe { (dev.drv.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING) };
+        if rc != CUDA_SUCCESS || stream.is_null() {
+            return Err(rc);
+        }
+        Ok(Self {
+            dev,
+            device_index,
+            stream,
+            d_msgs: 0,
+            d_pks: 0,
+            d_sigs: 0,
+            d_out: 0,
+            cap_msgs: 0,
+            cap_pks: 0,
+            cap_sigs: 0,
+            cap_out: 0,
+        })
+    }
+
+    fn ensure_buf(
+        drv: &CudaDriver,
+        ptr: &mut CuDevicePtr,
+        cap: &mut usize,
+        need: usize,
+    ) -> Result<(), CuResult> {
+        if *cap >= need {
+            return Ok(());
+        }
+        if *ptr != 0 {
+            let _ = unsafe { (drv.cu_mem_free)(*ptr) };
+            *ptr = 0;
+            *cap = 0;
+        }
+        let mut new_ptr: CuDevicePtr = 0;
+        let rc = unsafe { (drv.cu_mem_alloc)(&mut new_ptr, need) };
+        if rc != CUDA_SUCCESS || new_ptr == 0 {
+            return Err(rc);
+        }
+        *ptr = new_ptr;
+        *cap = need;
+        Ok(())
+    }
+
+    fn launch_batch(
+        &mut self,
+        msg_hashes32: *const u8,
+        pubkeys: *const u8,
+        sigs64: *const u8,
+        count: usize,
+        out_results: *mut u8,
+        ecdsa: bool,
+    ) -> Result<(), CuResult> {
+        if count == 0 {
+            return Ok(());
+        }
+        let drv = self.dev.drv;
+        ensure_ctx(drv, self.dev.cu_ctx)?;
+
+        let pk_stride = if ecdsa { 33 } else { 32 };
+        let msg_bytes = count * 32;
+        let pk_bytes = count * pk_stride;
+        let sig_bytes = count * 64;
+
+        Self::ensure_buf(drv, &mut self.d_msgs, &mut self.cap_msgs, msg_bytes)?;
+        Self::ensure_buf(drv, &mut self.d_pks, &mut self.cap_pks, pk_bytes)?;
+        Self::ensure_buf(drv, &mut self.d_sigs, &mut self.cap_sigs, sig_bytes)?;
+        Self::ensure_buf(drv, &mut self.d_out, &mut self.cap_out, count)?;
+
+        // Direct pageable H2D — pinned staging added host memcpy and slowed 1k–4k batches.
+        unsafe {
+            let rc = (drv.cu_memcpy_htod_async)(
+                self.d_msgs,
+                msg_hashes32.cast(),
+                msg_bytes,
+                self.stream,
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(rc);
+            }
+            let rc = (drv.cu_memcpy_htod_async)(self.d_pks, pubkeys.cast(), pk_bytes, self.stream);
+            if rc != CUDA_SUCCESS {
+                return Err(rc);
+            }
+            let rc = (drv.cu_memcpy_htod_async)(self.d_sigs, sigs64.cast(), sig_bytes, self.stream);
+            if rc != CUDA_SUCCESS {
+                return Err(rc);
+            }
+
+            let blocks = count.div_ceil(THREADS_PER_BLOCK as usize) as u32;
+            let mut d_msgs = self.d_msgs;
+            let mut d_pks = self.d_pks;
+            let mut d_sigs = self.d_sigs;
+            let mut d_out = self.d_out;
+            let mut n_arg = count as u64;
+
+            let rc = if ecdsa {
+                let mut d_pre_g = self.dev.d_pre_g;
+                let mut d_pre_g_128 = self.dev.d_pre_g_128;
+                let mut params: [*mut c_void; 7] = [
+                    (&mut d_msgs as *mut CuDevicePtr).cast(),
+                    (&mut d_pks as *mut CuDevicePtr).cast(),
+                    (&mut d_sigs as *mut CuDevicePtr).cast(),
+                    (&mut d_out as *mut CuDevicePtr).cast(),
+                    (&mut n_arg as *mut u64).cast(),
+                    (&mut d_pre_g as *mut CuDevicePtr).cast(),
+                    (&mut d_pre_g_128 as *mut CuDevicePtr).cast(),
+                ];
+                (drv.cu_launch_kernel)(
+                    self.dev.ecdsa_fn,
+                    blocks,
+                    1,
+                    1,
+                    THREADS_PER_BLOCK,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            } else {
+                let mut params: [*mut c_void; 5] = [
+                    (&mut d_msgs as *mut CuDevicePtr).cast(),
+                    (&mut d_pks as *mut CuDevicePtr).cast(),
+                    (&mut d_sigs as *mut CuDevicePtr).cast(),
+                    (&mut d_out as *mut CuDevicePtr).cast(),
+                    (&mut n_arg as *mut u64).cast(),
+                ];
+                (drv.cu_launch_kernel)(
+                    self.dev.schnorr_fn,
+                    blocks,
+                    1,
+                    1,
+                    THREADS_PER_BLOCK,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            };
+            if rc != CUDA_SUCCESS {
+                return Err(rc);
+            }
+
+            let rc = (drv.cu_memcpy_dtoh_async)(out_results.cast(), self.d_out, count, self.stream);
+            if rc != CUDA_SUCCESS {
+                return Err(rc);
+            }
+            let rc = (drv.cu_stream_synchronize)(self.stream);
+            if rc != CUDA_SUCCESS {
+                return Err(rc);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -266,39 +587,8 @@ pub fn gpu_timer_reset() {
     GPU_TIMERS.last_log_calls.store(0, Ordering::Relaxed);
 }
 
-fn upload_pre_g(ctx: *mut GpuCtx) -> Result<(), c_int> {
-    let (pre_g, pre_g_128) = crate::ecmult::pre_g_table_bytes();
-    const N: usize = 8192;
-    debug_assert_eq!(pre_g.len(), N * 64);
-    debug_assert_eq!(pre_g_128.len(), N * 64);
-    let rc = unsafe { blvm_secp_gpu_ctx_set_pre_g(ctx, pre_g.as_ptr(), pre_g_128.as_ptr(), N) };
-    if rc != BLVM_SECP_GPU_OK {
-        return Err(rc);
-    }
-    Ok(())
-}
-
-fn try_create_one(device_index: u32) -> Option<GpuState> {
-    unsafe {
-        let mut ctx: *mut GpuCtx = std::ptr::null_mut();
-        let rc = blvm_secp_gpu_ctx_create(&mut ctx, device_index);
-        if rc != BLVM_SECP_GPU_OK || ctx.is_null() {
-            eprintln!(
-                "[BLVM_SECP_GPU] native CUDA ctx create failed device={device_index} rc={rc}"
-            );
-            return None;
-        }
-        if let Err(rc) = upload_pre_g(ctx) {
-            eprintln!("[BLVM_SECP_GPU] PRE_G upload failed device={device_index} rc={rc}");
-            blvm_secp_gpu_ctx_destroy(ctx);
-            return None;
-        }
-        Some(GpuState { ctx, device_index })
-    }
-}
-
 /// Device self-test before trusting kernel verdicts. Fail-closed → no GPU pool.
-fn device_init_kat(ctx: *mut GpuCtx) -> Result<(), &'static str> {
+fn device_init_kat(state: &mut GpuState) -> Result<(), &'static str> {
     // ECDSA: RFC6979 sk=1 / msg=...07 (accept) + high-S (reject).
     let ecdsa_msg: [u8; 32] = [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -337,17 +627,17 @@ fn device_init_kat(ctx: *mut GpuCtx) -> Result<(), &'static str> {
     let pks = [ecdsa_pk, ecdsa_pk];
     let sigs = [ecdsa_sig, high_s_sig];
     let mut out = [0u8; 2];
-    let rc = unsafe {
-        blvm_secp_gpu_ecdsa_verify_batch(
-            ctx,
-            msgs.as_ptr() as *const u8,
-            pks.as_ptr() as *const u8,
-            sigs.as_ptr() as *const u8,
+    if state
+        .launch_batch(
+            msgs.as_ptr().cast(),
+            pks.as_ptr().cast(),
+            sigs.as_ptr().cast(),
             2,
             out.as_mut_ptr(),
+            true,
         )
-    };
-    if rc != BLVM_SECP_GPU_OK {
+        .is_err()
+    {
         return Err("ECDSA init KAT launch failed");
     }
     if out[0] == 0 {
@@ -381,17 +671,17 @@ fn device_init_kat(ctx: *mut GpuCtx) -> Result<(), &'static str> {
     let pks2 = [sch_pk, sch_pk];
     let sigs2 = [sch_sig, bad_r];
     let mut out2 = [0u8; 2];
-    let rc = unsafe {
-        blvm_secp_gpu_schnorr_verify_batch(
-            ctx,
-            msgs2.as_ptr() as *const u8,
-            pks2.as_ptr() as *const u8,
-            sigs2.as_ptr() as *const u8,
+    if state
+        .launch_batch(
+            msgs2.as_ptr().cast(),
+            pks2.as_ptr().cast(),
+            sigs2.as_ptr().cast(),
             2,
             out2.as_mut_ptr(),
+            false,
         )
-    };
-    if rc != BLVM_SECP_GPU_OK {
+        .is_err()
+    {
         return Err("Schnorr init KAT launch failed");
     }
     if out2[0] == 0 {
@@ -403,65 +693,99 @@ fn device_init_kat(ctx: *mut GpuCtx) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn decompress_embedded_ptx() -> Option<Vec<u8>> {
+    let mut ptx = miniz_oxide::inflate::decompress_to_vec_zlib(EMBEDDED_PTX_ZLIB).ok()?;
+    // `cuModuleLoadData` expects a NUL-terminated string when given PTX text.
+    ptx.push(0);
+    Some(ptx)
+}
+
 fn try_create_pool() -> Option<GpuPool> {
     if env_disabled("BLVM_SECP_GPU") {
         return None;
     }
-    // One probe. None means no library or no device; callers use the CPU path.
-    cuda_dyn::handle()?;
-    unsafe {
-        if blvm_secp_gpu_is_available() == 0 {
-            return None;
-        }
-        let n_dev = blvm_secp_gpu_device_count();
-        if n_dev == 0 {
-            return None;
-        }
-        let want = gpu_ctx_count();
-        let mut slots = Vec::with_capacity(want);
-        let mut created = 0u32;
-        let mut first_ctx: *mut GpuCtx = std::ptr::null_mut();
-        for i in 0..want {
-            let dev = (i as u32) % n_dev;
-            match try_create_one(dev) {
-                Some(st) => {
-                    if first_ctx.is_null() {
-                        first_ctx = st.ctx;
-                    }
-                    created += 1;
-                    slots.push(Mutex::new(Some(st)));
+    // One probe. None means no NVIDIA driver or no GPU; callers stay on CPU.
+    let drv = cuda_dyn::driver()?;
+    let n_dev = drv.device_count;
+    if n_dev == 0 {
+        return None;
+    }
+
+    let Some(ptx_nul) = decompress_embedded_ptx() else {
+        eprintln!("[BLVM_SECP_GPU] failed to decompress embedded PTX — using CPU");
+        return None;
+    };
+
+    let want = gpu_ctx_count();
+    let mut devices: HashMap<u32, Arc<DeviceRuntime>> = HashMap::new();
+    let mut slots: Vec<Mutex<Option<GpuState>>> = Vec::with_capacity(want);
+    let mut created = 0u32;
+    let mut first_live_idx: Option<usize> = None;
+
+    for i in 0..want {
+        let dev_idx = (i as u32) % n_dev;
+        let dev_rt = match devices.get(&dev_idx) {
+            Some(rt) => Arc::clone(rt),
+            None => match DeviceRuntime::create(drv, dev_idx, &ptx_nul) {
+                Ok(rt) => {
+                    let arc = Arc::new(rt);
+                    devices.insert(dev_idx, Arc::clone(&arc));
+                    arc
                 }
-                None => {
+                Err(e) => {
+                    eprintln!("[BLVM_SECP_GPU] runtime PTX init failed device={dev_idx}: {e}");
                     slots.push(Mutex::new(None));
+                    continue;
                 }
+            },
+        };
+        match GpuState::create(dev_rt, dev_idx) {
+            Ok(st) => {
+                if first_live_idx.is_none() {
+                    first_live_idx = Some(slots.len());
+                }
+                created += 1;
+                slots.push(Mutex::new(Some(st)));
+            }
+            Err(rc) => {
+                eprintln!("[BLVM_SECP_GPU] CUDA stream create failed device={dev_idx} rc={rc}");
+                slots.push(Mutex::new(None));
             }
         }
-        if created == 0 {
-            eprintln!("[BLVM_SECP_GPU] all CUDA ctx creates failed — using CPU");
-            return None;
-        }
-        if let Err(reason) = device_init_kat(first_ctx) {
+    }
+    drop(ptx_nul);
+
+    let Some(kat_idx) = first_live_idx else {
+        eprintln!("[BLVM_SECP_GPU] all CUDA ctx creates failed — using CPU");
+        return None;
+    };
+
+    {
+        let mut guard = slots[kat_idx].lock().ok()?;
+        let state = guard.as_mut()?;
+        if let Err(reason) = device_init_kat(state) {
             eprintln!("[BLVM_SECP_GPU] init KAT failed ({reason}) — using CPU");
-            // Drop destroys all ctxs.
+            drop(guard);
             drop(slots);
             return None;
         }
-        let min = gpu_batch_min();
-        let submitters = gpu_submitters_enabled();
-        let host_bridge = env_truthy("BLVM_SECP_GPU_HOST_BRIDGE");
-        eprintln!(
-            "[BLVM_SECP_GPU] native CUDA ready ctxs={created}/{want} devices={n_dev} \
-             batch_min={min} submitters={} timers={} device_crypto={} init_kat=ok — \
-             ECDSA/Schnorr batches ≥{min} use GPU (failover to CPU on launch failure)",
-            if submitters { "on" } else { "off" },
-            if gpu_timers_enabled() { "on" } else { "off" },
-            if host_bridge { "host-bridge" } else { "on" }
-        );
-        Some(GpuPool {
-            slots,
-            rr: AtomicUsize::new(0),
-        })
     }
+
+    let min = gpu_batch_min();
+    let submitters = gpu_submitters_enabled();
+    let host_bridge = env_truthy("BLVM_SECP_GPU_HOST_BRIDGE");
+    eprintln!(
+        "[BLVM_SECP_GPU] native CUDA ready (runtime PTX) ctxs={created}/{want} devices={n_dev} \
+         batch_min={min} submitters={} timers={} device_crypto={} init_kat=ok — \
+         ECDSA/Schnorr batches ≥{min} use GPU (failover to CPU on launch failure)",
+        if submitters { "on" } else { "off" },
+        if gpu_timers_enabled() { "on" } else { "off" },
+        if host_bridge { "host-bridge" } else { "on" }
+    );
+    Some(GpuPool {
+        slots,
+        rr: AtomicUsize::new(0),
+    })
 }
 
 fn gpu_pool() -> Option<&'static GpuPool> {
@@ -509,7 +833,7 @@ fn lock_gpu_slot() -> Option<(MutexGuard<'static, Option<GpuState>>, u64)> {
 }
 
 /// After a successful CUDA launch, fill verdicts via CPU-only verify (no GPU re-entry).
-/// Used when device crypto self-test failed at pool init (host-bridge mode).
+/// Used when `BLVM_SECP_GPU_HOST_BRIDGE=1` is set (debug only).
 fn ecdsa_host_bridge_fill(
     msgs: &[[u8; 32]],
     pubkeys: &[[u8; 33]],
@@ -551,26 +875,21 @@ fn device_crypto_ok() -> bool {
 }
 
 fn run_ecdsa_on_ctx(
-    ctx: *mut GpuCtx,
+    state: &mut GpuState,
     msgs: &[[u8; 32]],
     pubkeys: &[[u8; 33]],
     sigs: &[[u8; 64]],
     n: usize,
-) -> Result<Vec<bool>, c_int> {
+) -> Result<Vec<bool>, CuResult> {
     let mut out = vec![0u8; n];
-    let rc = unsafe {
-        blvm_secp_gpu_ecdsa_verify_batch(
-            ctx,
-            msgs.as_ptr() as *const u8,
-            pubkeys.as_ptr() as *const u8,
-            sigs.as_ptr() as *const u8,
-            n,
-            out.as_mut_ptr(),
-        )
-    };
-    if rc != BLVM_SECP_GPU_OK {
-        return Err(rc);
-    }
+    state.launch_batch(
+        msgs.as_ptr().cast(),
+        pubkeys.as_ptr().cast(),
+        sigs.as_ptr().cast(),
+        n,
+        out.as_mut_ptr(),
+        true,
+    )?;
     if device_crypto_ok() {
         Ok(out.into_iter().map(|b| b != 0).collect())
     } else {
@@ -604,26 +923,21 @@ struct SubmitterHub {
 }
 
 fn run_schnorr_on_ctx(
-    ctx: *mut GpuCtx,
+    state: &mut GpuState,
     msg_buf: &[u8],
     pubkeys: &[[u8; 32]],
     sigs: &[[u8; 64]],
     n: usize,
-) -> Result<Vec<bool>, c_int> {
+) -> Result<Vec<bool>, CuResult> {
     let mut out = vec![0u8; n];
-    let rc = unsafe {
-        blvm_secp_gpu_schnorr_verify_batch(
-            ctx,
-            msg_buf.as_ptr(),
-            pubkeys.as_ptr() as *const u8,
-            sigs.as_ptr() as *const u8,
-            n,
-            out.as_mut_ptr(),
-        )
-    };
-    if rc != BLVM_SECP_GPU_OK {
-        return Err(rc);
-    }
+    state.launch_batch(
+        msg_buf.as_ptr(),
+        pubkeys.as_ptr().cast(),
+        sigs.as_ptr().cast(),
+        n,
+        out.as_mut_ptr(),
+        false,
+    )?;
     if device_crypto_ok() {
         Ok(out.into_iter().map(|b| b != 0).collect())
     } else {
@@ -638,10 +952,7 @@ fn submitter_hub() -> Option<&'static SubmitterHub> {
     }
     static HUB: OnceLock<Option<SubmitterHub>> = OnceLock::new();
     HUB.get_or_init(|| {
-        let pool = match gpu_pool() {
-            Some(p) => p,
-            None => return None,
-        };
+        let pool = gpu_pool()?;
         let (tx, rx) = crossbeam_channel::unbounded::<GpuJob>();
         let n_workers = pool.slots.len().max(1);
         for w in 0..n_workers {
@@ -670,7 +981,7 @@ fn submitter_hub() -> Option<&'static SubmitterHub> {
                                 };
                                 let t_k = Instant::now();
                                 let result = run_ecdsa_on_ctx(
-                                    st.ctx,
+                                    st,
                                     &job.msgs[..n],
                                     &job.pubkeys[..n],
                                     &job.sigs[..n],
@@ -712,7 +1023,7 @@ fn submitter_hub() -> Option<&'static SubmitterHub> {
                                 };
                                 let t_k = Instant::now();
                                 let result = run_schnorr_on_ctx(
-                                    st.ctx,
+                                    st,
                                     &job.msgs,
                                     &job.pubkeys[..n],
                                     &job.sigs[..n],
@@ -795,11 +1106,11 @@ fn ecdsa_verify_batch_ungated(
     } else {
         lock_ns_pass
     };
-    let ctx = guard.as_mut()?.ctx;
+    let state = guard.as_mut()?;
 
     let pack_ns = 0u64;
     let t_k = Instant::now();
-    match run_ecdsa_on_ctx(ctx, &msgs[..n], &pubkeys[..n], &sigs[..n], n) {
+    match run_ecdsa_on_ctx(state, &msgs[..n], &pubkeys[..n], &sigs[..n], n) {
         Ok(v) => {
             let kernel_ns = t_k.elapsed().as_nanos() as u64;
             if timers {
@@ -820,7 +1131,6 @@ pub fn try_ecdsa_verify_batch(
     msgs: &[[u8; 32]],
     pubkeys: &[[u8; 33]],
 ) -> Option<Vec<bool>> {
-    cuda_dyn::handle()?;
     let n = sigs.len().min(msgs.len()).min(pubkeys.len());
     if n == 0 {
         return Some(Vec::new());
@@ -874,10 +1184,10 @@ fn schnorr_verify_batch_ungated(
     }
 
     let (mut guard, lock_ns) = lock_gpu_slot()?;
-    let ctx = guard.as_mut()?.ctx;
+    let state = guard.as_mut()?;
 
     let t_k = Instant::now();
-    let result = run_schnorr_on_ctx(ctx, &msg_buf, pubkeys, sigs, n);
+    let result = run_schnorr_on_ctx(state, &msg_buf, pubkeys, sigs, n);
     let kernel_ns = t_k.elapsed().as_nanos() as u64;
     match result {
         Ok(v) => {
@@ -899,7 +1209,6 @@ pub fn try_schnorr_verify_batch(
     msgs: &[&[u8]],
     pubkeys: &[[u8; 32]],
 ) -> Option<Vec<bool>> {
-    cuda_dyn::handle()?;
     let n = sigs.len().min(msgs.len()).min(pubkeys.len());
     if n == 0 {
         return Some(Vec::new());
@@ -957,5 +1266,14 @@ mod tests {
         assert_eq!(parse_schnorr_batch_min(None, 128), 128);
         assert_eq!(parse_schnorr_batch_min(Some("64"), 1024), 64);
         assert_eq!(parse_schnorr_batch_min(Some("0"), 512), 256);
+    }
+
+    #[test]
+    fn embedded_ptx_decompresses_with_expected_entries() {
+        let bytes = decompress_embedded_ptx().expect("embedded PTX must decompress");
+        assert_eq!(bytes.last(), Some(&0), "PTX buffer must be NUL-terminated");
+        let text = std::str::from_utf8(&bytes[..bytes.len() - 1]).expect("PTX must be UTF-8");
+        assert!(text.contains(".visible .entry blvm_ecdsa_verify_batch_kernel("));
+        assert!(text.contains(".visible .entry blvm_schnorr_verify_batch_kernel("));
     }
 }
