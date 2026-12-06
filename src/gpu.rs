@@ -720,7 +720,7 @@ fn try_create_pool() -> Option<GpuPool> {
     let mut devices: HashMap<u32, Arc<DeviceRuntime>> = HashMap::new();
     let mut slots: Vec<Mutex<Option<GpuState>>> = Vec::with_capacity(want);
     let mut created = 0u32;
-    let mut first_live_idx: Option<usize> = None;
+    let mut kat_slot_by_dev: HashMap<u32, usize> = HashMap::new();
 
     for i in 0..want {
         let dev_idx = (i as u32) % n_dev;
@@ -741,9 +741,7 @@ fn try_create_pool() -> Option<GpuPool> {
         };
         match GpuState::create(dev_rt, dev_idx) {
             Ok(st) => {
-                if first_live_idx.is_none() {
-                    first_live_idx = Some(slots.len());
-                }
+                kat_slot_by_dev.entry(dev_idx).or_insert(slots.len());
                 created += 1;
                 slots.push(Mutex::new(Some(st)));
             }
@@ -755,18 +753,36 @@ fn try_create_pool() -> Option<GpuPool> {
     }
     drop(ptx_nul);
 
-    let Some(kat_idx) = first_live_idx else {
+    if kat_slot_by_dev.is_empty() {
         eprintln!("[BLVM_SECP_GPU] all CUDA ctx creates failed — using CPU");
         return None;
-    };
+    }
 
-    {
-        let mut guard = slots[kat_idx].lock().ok()?;
-        let state = guard.as_mut()?;
+    // Verify every distinct physical device before exposing any slot on it.
+    let mut failed_devs: Vec<u32> = Vec::new();
+    for (&dev_idx, &slot_idx) in &kat_slot_by_dev {
+        let mut guard = slots[slot_idx].lock().ok()?;
+        let Some(state) = guard.as_mut() else {
+            continue;
+        };
         if let Err(reason) = device_init_kat(state) {
-            eprintln!("[BLVM_SECP_GPU] init KAT failed ({reason}) — using CPU");
-            drop(guard);
-            drop(slots);
+            eprintln!("[BLVM_SECP_GPU] init KAT failed on device={dev_idx} ({reason})");
+            failed_devs.push(dev_idx);
+        }
+    }
+    if !failed_devs.is_empty() {
+        for slot in &slots {
+            if let Ok(mut g) = slot.lock() {
+                if g.as_ref()
+                    .is_some_and(|s| failed_devs.contains(&s.device_index))
+                {
+                    *g = None;
+                    created = created.saturating_sub(1);
+                }
+            }
+        }
+        if created == 0 {
+            eprintln!("[BLVM_SECP_GPU] init KAT failed on all devices — using CPU");
             return None;
         }
     }

@@ -10,7 +10,8 @@ BLVM_HD int blvm_ecdsa_verify_one(const uint8_t msg32[32], const uint8_t pk33[33
     if (sc_set_b32(&r, sig64)) return 0;
     if (sc_set_b32(&s, sig64 + 32)) return 0;
     if (sc_is0(&r) || sc_is0(&s) || sc_is_high(&s)) return 0;
-    if (sc_set_b32(&z, msg32)) return 0;
+    /* Reduce message hash mod n (matches CPU Scalar::set_b32 and libsecp256k1). */
+    (void)sc_set_b32(&z, msg32);
     Gej q;
     if (!ge_from_compressed(&q, pk33)) return 0;
     sc_inv(&sinv, &s);

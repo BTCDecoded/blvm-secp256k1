@@ -178,3 +178,46 @@ fn gpu_rejects_field_overflow_encodings() {
     assert!(!gpu_e[9], "GPU must reject ECDSA pk x=p");
     assert!(!ecdsa_verify_one_compact(&esigs[9], &emsgs[9], &epks[9]));
 }
+
+#[test]
+fn gpu_ecdsa_accepts_message_hash_ge_order_n_matching_cpu() {
+    if !gpu_available() {
+        eprintln!("skip: native CUDA context unavailable");
+        return;
+    }
+    let n = GPU_BATCH_MIN.max(128);
+    let mut sigs = Vec::with_capacity(n);
+    let mut msgs = Vec::with_capacity(n);
+    let mut pks = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut sk = [0u8; 32];
+        sk[30] = (i / 256) as u8;
+        sk[31] = (i % 256) as u8;
+        if sk == [0u8; 32] {
+            sk[31] = 1;
+        }
+        // First 8 entries use msg >= n (must reduce mod n, matching CPU & libsecp256k1).
+        let msg = if i < 8 {
+            let mut m = [0xffu8; 32];
+            m[31] = 0xffu8.wrapping_sub(i as u8);
+            m
+        } else {
+            let mut m = [0u8; 32];
+            m[30] = ((i * 7) / 256) as u8;
+            m[31] = ((i * 7) % 256) as u8;
+            m
+        };
+        let pk = ge_to_compressed(&pubkey_from_secret(&scalar_from_b32(&sk)));
+        let sig = ecdsa_sign_compact_rfc6979(&msg, &sk).expect("sign");
+        sigs.push(sig);
+        msgs.push(msg);
+        pks.push(pk);
+    }
+
+    let gpu = try_ecdsa_verify_batch(&sigs, &msgs, &pks).expect("GPU batch should run");
+    let cpu: Vec<bool> = (0..n)
+        .map(|i| ecdsa_verify_one_compact(&sigs[i], &msgs[i], &pks[i]))
+        .collect();
+    assert!(cpu.iter().all(|&ok| ok), "CPU must accept msg >= n");
+    assert_eq!(gpu, cpu, "GPU must match CPU on msg >= n");
+}
