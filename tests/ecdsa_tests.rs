@@ -462,7 +462,7 @@ fn test_ecdsa_sig_normalize() {
 #[test]
 fn ecdsa_verify_batch_results_all_valid_and_mixed() {
     use blvm_secp256k1::ecdsa::{
-        ecdsa_sig_parse_compact, ecdsa_sig_verify, ecdsa_sign_compact_rfc6979,
+        ecdsa_sig_parse_compact, ecdsa_sig_verify, ecdsa_sign_compact_rfc6979, ecdsa_verify_batch,
         ecdsa_verify_batch_results, ge_from_compressed, ge_to_compressed, pubkey_from_secret,
     };
     use blvm_secp256k1::scalar::Scalar;
@@ -507,7 +507,8 @@ fn ecdsa_verify_batch_results_all_valid_and_mixed() {
         expected.iter().all(|&ok| ok),
         "fixture singles must verify: {expected:?}"
     );
-    // batch_results may take CPU all-or-nothing then fall back; must match per-sig.
+    // batch_results must match per-sig across all-valid and mixed sets.
+    assert!(ecdsa_verify_batch(&sigs, &msgs, &pks));
     assert_eq!(ecdsa_verify_batch_results(&sigs, &msgs, &pks), expected);
 
     sigs[3][40] ^= 0x01;
@@ -515,8 +516,121 @@ fn ecdsa_verify_batch_results_all_valid_and_mixed() {
         .map(|i| verify_one(&sigs[i], &msgs[i], &pks[i]))
         .collect();
     assert!(!mixed_expected[3]);
+    assert!(!ecdsa_verify_batch(&sigs, &msgs, &pks));
     assert_eq!(
         ecdsa_verify_batch_results(&sigs, &msgs, &pks),
         mixed_expected
+    );
+}
+
+#[test]
+fn ecdsa_verify_batch_accepts_both_r_parities_and_multi_chunk_sizes() {
+    use blvm_secp256k1::ecdsa::{
+        ecdsa_sig_parse_compact, ecdsa_sign_compact_rfc6979, ecdsa_verify_batch,
+        ecdsa_verify_batch_results, ecdsa_verify_one_compact, ge_to_compressed, pubkey_from_secret,
+    };
+    use blvm_secp256k1::group::{Ge, Gej};
+
+    let n = 135usize; // crosses two 64-entry CPU_BATCH_CHUNK boundaries
+    let mut sigs = Vec::with_capacity(n);
+    let mut msgs = Vec::with_capacity(n);
+    let mut pks = Vec::with_capacity(n);
+    let mut saw_even_ry = false;
+    let mut saw_odd_ry = false;
+
+    for i in 0..n {
+        let mut sk = [0u8; 32];
+        sk[30] = ((i + 1) / 256) as u8;
+        sk[31] = ((i + 1) % 256) as u8;
+        let mut msg = [0u8; 32];
+        msg[0] = (i as u8).wrapping_mul(7);
+        msg[31] = (i as u8).wrapping_mul(13).wrapping_add(1);
+        let pk_ge = pubkey_from_secret(&scalar_from_b32(&sk));
+        let pk = ge_to_compressed(&pk_ge);
+        let sig = ecdsa_sign_compact_rfc6979(&msg, &sk).expect("sign");
+
+        // Recompute R = u1*G + u2*P to confirm the fixture contains both even and odd R.y.
+        let (r, s) = ecdsa_sig_parse_compact(&sig).expect("parse");
+        let mut sinv = Scalar::zero();
+        sinv.inv_var(&s);
+        let mut m = Scalar::zero();
+        let _ = m.set_b32(&msg);
+        let mut u1 = Scalar::zero();
+        u1.mul(&sinv, &m);
+        let mut u2 = Scalar::zero();
+        u2.mul(&sinv, &r);
+        let mut pkj = Gej::default();
+        pkj.set_ge(&pk_ge);
+        let mut rj = Gej::default();
+        blvm_secp256k1::ecmult::ecmult(&mut rj, &pkj, &u2, Some(&u1));
+        let mut r_aff = Ge::default();
+        r_aff.set_gej(&mut rj);
+        r_aff.y.normalize();
+        if r_aff.y.is_odd() {
+            saw_odd_ry = true;
+        } else {
+            saw_even_ry = true;
+        }
+
+        sigs.push(sig);
+        msgs.push(msg);
+        pks.push(pk);
+    }
+
+    assert!(
+        saw_even_ry && saw_odd_ry,
+        "fixture must span both R.y parities"
+    );
+
+    for &len in &[0usize, 1, 2, 16, 63, 64, 65, 128, 129, n] {
+        assert!(
+            ecdsa_verify_batch(&sigs[..len], &msgs[..len], &pks[..len]),
+            "valid batch of len {len} must pass"
+        );
+        assert_eq!(
+            ecdsa_verify_batch_results(&sigs[..len], &msgs[..len], &pks[..len]),
+            vec![true; len],
+            "valid batch_results of len {len} must all be true"
+        );
+    }
+
+    // Exercise mixed failure modes across chunk boundaries:
+    // corrupted sig, high-S sig, zero r, invalid pubkey, and msg >= n (reduced mod n).
+    let mut mixed_sigs = sigs.clone();
+    let mut mixed_msgs = msgs.clone();
+    let mut mixed_pks = pks.clone();
+
+    // 1. Corrupted sig at index 0 (chunk 0 start)
+    mixed_sigs[0][63] ^= 0x01;
+    // 2. High-S sig at index 63 (chunk 0 end)
+    let (r63, s63) = ecdsa_sig_parse_compact(&mixed_sigs[63]).expect("parse");
+    let mut neg_s63 = Scalar::zero();
+    neg_s63.negate(&s63);
+    assert!(neg_s63.is_high());
+    mixed_sigs[63] = blvm_secp256k1::ecdsa::ecdsa_sig_serialize_compact(&r63, &neg_s63);
+    // 3. Zero r at index 64 (chunk 1 start)
+    mixed_sigs[64][..32].fill(0);
+    // 4. Invalid pubkey prefix at index 127 (chunk 1 end)
+    mixed_pks[127][0] = 0x04;
+    // 5. Message >= curve order n at index 129 (chunk 2), signed with the reduced message
+    let msg_ge_n = [0xFFu8; 32];
+    let mut sk129 = [0u8; 32];
+    sk129[31] = 130;
+    let sig129 = ecdsa_sign_compact_rfc6979(&msg_ge_n, &sk129).expect("sign msg >= n");
+    mixed_sigs[129] = sig129;
+    mixed_msgs[129] = msg_ge_n;
+
+    assert!(!ecdsa_verify_batch(&mixed_sigs, &mixed_msgs, &mixed_pks));
+    let expected: Vec<bool> = (0..n)
+        .map(|i| ecdsa_verify_one_compact(&mixed_sigs[i], &mixed_msgs[i], &mixed_pks[i]))
+        .collect();
+    assert!(!expected[0]);
+    assert!(!expected[63]);
+    assert!(!expected[64]);
+    assert!(!expected[127]);
+    assert!(expected[129], "msg >= n reduces mod n and verifies");
+    assert_eq!(
+        ecdsa_verify_batch_results(&mixed_sigs, &mixed_msgs, &mixed_pks),
+        expected
     );
 }
