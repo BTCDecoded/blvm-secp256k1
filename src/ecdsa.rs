@@ -48,11 +48,11 @@ fn ecdsa_const_p_minus_order() -> &'static FieldElement {
 }
 
 /// Batch verify ECDSA signatures. Returns true if all valid, false if any invalid.
-/// Uses a verifier-chosen linear combination: sum z_i*(u1_i*G + u2_i*P_i) == sum z_i*R_i.
-/// Each z_i is a fresh nonzero scalar. Rejects high-S.
+/// Rejects high-S.
 ///
 /// Large batches (≥ [`crate::gpu::GPU_BATCH_MIN`]) try native CUDA when linked
-/// and a device is up; GPU miss falls back to CPU.
+/// and a device is up; GPU miss falls back to CPU using chunked Montgomery
+/// batch scalar inversion + per-signature verification.
 pub fn ecdsa_verify_batch(sigs: &[[u8; 64]], msgs: &[[u8; 32]], pubkeys: &[[u8; 33]]) -> bool {
     if let Some(results) = crate::gpu::try_ecdsa_verify_batch(sigs, msgs, pubkeys) {
         return results.iter().all(|&ok| ok);
@@ -60,34 +60,78 @@ pub fn ecdsa_verify_batch(sigs: &[[u8; 64]], msgs: &[[u8; 32]], pubkeys: &[[u8; 
     ecdsa_verify_batch_cpu(sigs, msgs, pubkeys)
 }
 
+const CPU_BATCH_CHUNK: usize = 64;
+
 fn ecdsa_verify_batch_cpu(sigs: &[[u8; 64]], msgs: &[[u8; 32]], pubkeys: &[[u8; 33]]) -> bool {
     let n = sigs.len().min(msgs.len()).min(pubkeys.len());
     if n == 0 {
         return true;
     }
     if n == 1 {
-        if let (Some((sigr, sigs_scalar)), Some(pk), Some(msg)) = (
-            ecdsa_sig_parse_compact(&sigs[0]),
-            ge_from_compressed(&pubkeys[0]),
-            {
-                let mut m = Scalar::zero();
-                let _ = m.set_b32(&msgs[0]);
-                Some(m)
-            },
-        ) {
-            return ecdsa_sig_verify(&sigr, &sigs_scalar, &pk, &msg);
-        }
-        return false;
+        return ecdsa_verify_one_compact(&sigs[0], &msgs[0], &pubkeys[0]);
     }
 
-    if n <= 64 {
-        ecdsa_verify_batch_stack(sigs, msgs, pubkeys, n)
-    } else {
-        ecdsa_verify_batch_heap(sigs, msgs, pubkeys, n)
+    let mut sigrs = [Scalar::zero(); CPU_BATCH_CHUNK];
+    let mut sigss = [Scalar::zero(); CPU_BATCH_CHUNK];
+    let mut msgs_sc = [Scalar::zero(); CPU_BATCH_CHUNK];
+    let mut pks = [Ge::default(); CPU_BATCH_CHUNK];
+    let mut prods = [Scalar::zero(); CPU_BATCH_CHUNK];
+
+    let mut start = 0;
+    while start < n {
+        let end = (start + CPU_BATCH_CHUNK).min(n);
+        let k = end - start;
+        for j in 0..k {
+            let i = start + j;
+            let (sigr, sigs_scalar) = match ecdsa_sig_parse_compact(&sigs[i]) {
+                Some(s) => s,
+                None => return false,
+            };
+            if sigs_scalar.is_high() {
+                return false;
+            }
+            let pk = match ge_from_compressed(&pubkeys[i]) {
+                Some(p) if !p.infinity => p,
+                _ => return false,
+            };
+            let mut m = Scalar::zero();
+            let _ = m.set_b32(&msgs[i]);
+
+            sigrs[j] = sigr;
+            sigss[j] = sigs_scalar;
+            msgs_sc[j] = m;
+            pks[j] = pk;
+            if j == 0 {
+                prods[0] = sigs_scalar;
+            } else {
+                let prev = prods[j - 1];
+                prods[j].mul(&prev, &sigs_scalar);
+            }
+        }
+
+        let mut acc_inv = Scalar::zero();
+        acc_inv.inv_var(&prods[k - 1]);
+        for j in (0..k).rev() {
+            let sinv = if j > 0 {
+                let mut inv_j = Scalar::zero();
+                inv_j.mul(&acc_inv, &prods[j - 1]);
+                let prev = acc_inv;
+                acc_inv.mul(&prev, &sigss[j]);
+                inv_j
+            } else {
+                acc_inv
+            };
+            if !ecdsa_sig_verify_with_sinv(&sigrs[j], &sinv, &pks[j], &msgs_sc[j]) {
+                return false;
+            }
+        }
+        start = end;
     }
+    true
 }
 
-/// Per-signature ECDSA batch verify (GPU when available, else CPU batch + serial fallback).
+/// Per-signature ECDSA batch verify (GPU when available, else CPU chunked Montgomery
+/// batch scalar inversion + per-signature verification).
 ///
 /// Same contract as Schnorr collector drain: one `bool` per input index. Invalid parse
 /// yields `false` for that index. Prefer this over [`ecdsa_verify_batch`] when callers
@@ -106,12 +150,69 @@ pub fn ecdsa_verify_batch_results(
         return results;
     }
 
-    if ecdsa_verify_batch_cpu(sigs, msgs, pubkeys) {
-        return vec![true; n];
+    if n == 1 {
+        return vec![ecdsa_verify_one_compact(&sigs[0], &msgs[0], &pubkeys[0])];
     }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        out.push(ecdsa_verify_one_compact(&sigs[i], &msgs[i], &pubkeys[i]));
+
+    let mut out = vec![false; n];
+    let mut indices = [0usize; CPU_BATCH_CHUNK];
+    let mut sigrs = [Scalar::zero(); CPU_BATCH_CHUNK];
+    let mut sigss = [Scalar::zero(); CPU_BATCH_CHUNK];
+    let mut msgs_sc = [Scalar::zero(); CPU_BATCH_CHUNK];
+    let mut pks = [Ge::default(); CPU_BATCH_CHUNK];
+    let mut prods = [Scalar::zero(); CPU_BATCH_CHUNK];
+
+    let mut start = 0;
+    while start < n {
+        let end = (start + CPU_BATCH_CHUNK).min(n);
+        let mut k = 0usize;
+        for i in start..end {
+            let (sigr, sigs_scalar) = match ecdsa_sig_parse_compact(&sigs[i]) {
+                Some(s) => s,
+                None => continue,
+            };
+            if sigs_scalar.is_high() {
+                continue;
+            }
+            let pk = match ge_from_compressed(&pubkeys[i]) {
+                Some(p) if !p.infinity => p,
+                _ => continue,
+            };
+            let mut m = Scalar::zero();
+            let _ = m.set_b32(&msgs[i]);
+
+            indices[k] = i;
+            sigrs[k] = sigr;
+            sigss[k] = sigs_scalar;
+            msgs_sc[k] = m;
+            pks[k] = pk;
+            if k == 0 {
+                prods[0] = sigs_scalar;
+            } else {
+                let prev = prods[k - 1];
+                prods[k].mul(&prev, &sigs_scalar);
+            }
+            k += 1;
+        }
+
+        if k > 0 {
+            let mut acc_inv = Scalar::zero();
+            acc_inv.inv_var(&prods[k - 1]);
+            for j in (0..k).rev() {
+                let sinv = if j > 0 {
+                    let mut inv_j = Scalar::zero();
+                    inv_j.mul(&acc_inv, &prods[j - 1]);
+                    let prev = acc_inv;
+                    acc_inv.mul(&prev, &sigss[j]);
+                    inv_j
+                } else {
+                    acc_inv
+                };
+                out[indices[j]] =
+                    ecdsa_sig_verify_with_sinv(&sigrs[j], &sinv, &pks[j], &msgs_sc[j]);
+            }
+        }
+        start = end;
     }
     out
 }
@@ -170,174 +271,8 @@ pub fn ecdsa_der_to_compact(
     Some(ecdsa_sig_serialize_compact(&sigr, &sigs))
 }
 
-fn ecdsa_verify_batch_stack(
-    sigs: &[[u8; 64]],
-    msgs: &[[u8; 32]],
-    pubkeys: &[[u8; 33]],
-    n: usize,
-) -> bool {
-    use crate::group::Gej;
-
-    let mut u1_vec = [Scalar::zero(); 64];
-    let mut u2_vec = [Scalar::zero(); 64];
-    let mut pk_vec = [Ge::default(); 64];
-    let mut r_pt_vec = [Ge::default(); 64];
-    let mut z_vec = [Scalar::zero(); 64];
-
-    for i in 0..n {
-        let (sigr, sigs_scalar) = match ecdsa_sig_parse_compact(&sigs[i]) {
-            Some(s) => s,
-            None => return false,
-        };
-        if sigr.is_zero() || sigs_scalar.is_zero() || sigs_scalar.is_high() {
-            return false;
-        }
-        let pk = match ge_from_compressed(&pubkeys[i]) {
-            Some(p) => p,
-            None => return false,
-        };
-        let mut m = Scalar::zero();
-        let _ = m.set_b32(&msgs[i]);
-
-        let mut sn = Scalar::zero();
-        sn.inv_var(&sigs_scalar);
-        let mut u1 = Scalar::zero();
-        u1.mul(&sn, &m);
-        let mut u2 = Scalar::zero();
-        u2.mul(&sn, &sigr);
-        u1_vec[i] = u1;
-        u2_vec[i] = u2;
-        pk_vec[i] = pk;
-
-        let mut r_buf = [0u8; 32];
-        sigr.get_b32(&mut r_buf);
-        let mut rx_fe = FieldElement::zero();
-        if !rx_fe.set_b32_limit(&r_buf) {
-            return false;
-        }
-        let mut r_ge = Ge::default();
-        if !r_ge.set_xo_var(&rx_fe, false) {
-            return false;
-        }
-        r_pt_vec[i] = r_ge;
-
-        z_vec[i] = Scalar::random_nonzero();
-    }
-
-    let mut g_scalar = Scalar::zero();
-    for i in 0..n {
-        let mut term = Scalar::zero();
-        term.mul(&z_vec[i], &u1_vec[i]);
-        let mut g_new = Scalar::zero();
-        g_new.add(&g_scalar, &term);
-        g_scalar = g_new;
-    }
-
-    let mut left_scalars = [Scalar::zero(); 64];
-    for i in 0..n {
-        let mut term = Scalar::zero();
-        term.mul(&z_vec[i], &u2_vec[i]);
-        left_scalars[i] = term;
-    }
-
-    let mut sum_left = Gej::default();
-    ecmult::ecmult_multi(&mut sum_left, &g_scalar, &left_scalars[..n], &pk_vec[..n]);
-
-    let mut sum_right = Gej::default();
-    ecmult::ecmult_multi(&mut sum_right, &Scalar::zero(), &z_vec[..n], &r_pt_vec[..n]);
-
-    let mut neg_right = Gej::default();
-    neg_right.neg(&sum_right);
-    let mut diff = Gej::default();
-    diff.add_var(&sum_left, &neg_right);
-    diff.is_infinity()
-}
-
-fn ecdsa_verify_batch_heap(
-    sigs: &[[u8; 64]],
-    msgs: &[[u8; 32]],
-    pubkeys: &[[u8; 33]],
-    n: usize,
-) -> bool {
-    use crate::group::Gej;
-
-    let mut u1_vec = Vec::with_capacity(n);
-    let mut u2_vec = Vec::with_capacity(n);
-    let mut pk_vec = Vec::with_capacity(n);
-    let mut r_pt_vec = Vec::with_capacity(n);
-    let mut z_vec = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let (sigr, sigs_scalar) = match ecdsa_sig_parse_compact(&sigs[i]) {
-            Some(s) => s,
-            None => return false,
-        };
-        if sigr.is_zero() || sigs_scalar.is_zero() || sigs_scalar.is_high() {
-            return false;
-        }
-        let pk = match ge_from_compressed(&pubkeys[i]) {
-            Some(p) => p,
-            None => return false,
-        };
-        let mut m = Scalar::zero();
-        let _ = m.set_b32(&msgs[i]);
-
-        let mut sn = Scalar::zero();
-        sn.inv_var(&sigs_scalar);
-        let mut u1 = Scalar::zero();
-        u1.mul(&sn, &m);
-        let mut u2 = Scalar::zero();
-        u2.mul(&sn, &sigr);
-        u1_vec.push(u1);
-        u2_vec.push(u2);
-        pk_vec.push(pk);
-
-        let mut r_buf = [0u8; 32];
-        sigr.get_b32(&mut r_buf);
-        let mut rx_fe = FieldElement::zero();
-        if !rx_fe.set_b32_limit(&r_buf) {
-            return false;
-        }
-        let mut r_ge = Ge::default();
-        if !r_ge.set_xo_var(&rx_fe, false) {
-            return false;
-        }
-        r_pt_vec.push(r_ge);
-
-        z_vec.push(Scalar::random_nonzero());
-    }
-
-    let mut g_scalar = Scalar::zero();
-    for i in 0..n {
-        let mut term = Scalar::zero();
-        term.mul(&z_vec[i], &u1_vec[i]);
-        let mut g_new = Scalar::zero();
-        g_new.add(&g_scalar, &term);
-        g_scalar = g_new;
-    }
-
-    let mut left_scalars = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut term = Scalar::zero();
-        term.mul(&z_vec[i], &u2_vec[i]);
-        left_scalars.push(term);
-    }
-
-    let mut sum_left = Gej::default();
-    ecmult::ecmult_multi(&mut sum_left, &g_scalar, &left_scalars, &pk_vec);
-
-    let mut sum_right = Gej::default();
-    ecmult::ecmult_multi(&mut sum_right, &Scalar::zero(), &z_vec, &r_pt_vec);
-
-    let mut neg_right = Gej::default();
-    neg_right.neg(&sum_right);
-    let mut diff = Gej::default();
-    diff.add_var(&sum_left, &neg_right);
-    diff.is_infinity()
-}
-
 /// Verify ECDSA signature (r,s) against pubkey and message hash.
-/// Returns true if valid. Does not enforce low-S (accepts both).
+/// Returns true if valid. Rejects high-S.
 pub fn ecdsa_sig_verify(sigr: &Scalar, sigs: &Scalar, pubkey: &Ge, message: &Scalar) -> bool {
     if sigr.is_zero() || sigs.is_zero() || sigs.is_high() || pubkey.infinity {
         return false;
@@ -345,10 +280,15 @@ pub fn ecdsa_sig_verify(sigr: &Scalar, sigs: &Scalar, pubkey: &Ge, message: &Sca
 
     let mut sn = Scalar::zero();
     sn.inv_var(sigs);
+    ecdsa_sig_verify_with_sinv(sigr, &sn, pubkey, message)
+}
+
+#[inline]
+fn ecdsa_sig_verify_with_sinv(sigr: &Scalar, sinv: &Scalar, pubkey: &Ge, message: &Scalar) -> bool {
     let mut u1 = Scalar::zero();
-    u1.mul(&sn, message);
+    u1.mul(sinv, message);
     let mut u2 = Scalar::zero();
-    u2.mul(&sn, sigr);
+    u2.mul(sinv, sigr);
 
     let mut pubkeyj = Gej::default();
     pubkeyj.set_ge(pubkey);
